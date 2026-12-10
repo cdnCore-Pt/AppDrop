@@ -183,6 +183,78 @@ class AppUpgradeServiceTest extends TestCase {
 		$this->service->reconcile('myapp', $this->appPath);
 	}
 
+	public function testUpgradeStartedTellsWhetherTheUpgradeRoutineWasEntered(): void {
+		// The installer may only roll files back while the DB is provably untouched.
+		$this->dbVersion('1.0.0');
+		$this->codeVersion('1.0.0');
+		$this->service->reconcile('myapp', $this->appPath);
+		$this->assertFalse($this->service->upgradeStarted());
+
+		$this->codeVersion('1.1.0');
+		$this->appManager->method('upgradeApp')->willThrowException(new \RuntimeException('boom'));
+		try {
+			$this->service->reconcile('myapp', $this->appPath);
+		} catch (AppInstallException) {
+		}
+		$this->assertTrue($this->service->upgradeStarted());
+
+		$this->codeVersion('1.0.0');
+		$this->service->reconcile('myapp', $this->appPath);
+		$this->assertFalse($this->service->upgradeStarted(), 'reset on every reconcile');
+	}
+
+	public function testLegacyUpdateAppReturningFalseLeavesTheDbUntouched(): void {
+		// NC 30/31 \OC_App::updateApp() returns false only before any DB access
+		// (app path missing, legacy appinfo/database.xml): the installer may roll back.
+		$this->dbVersion('1.0.0');
+		$this->codeVersion('1.1.0');
+		$this->service->legacyUpdateAppReturns = false;
+		$this->logger->expects($this->once())->method('error');
+
+		try {
+			$this->service->reconcile('myapp', $this->appPath);
+			$this->fail('expected AppInstallException');
+		} catch (AppInstallException $e) {
+			$this->assertStringContainsString('refused', $e->getMessage());
+		}
+		$this->assertFalse($this->service->upgradeStarted());
+	}
+
+	public function testUpgradeFailureDoesNotSuggestRestoringABackupOverAMigratedDb(): void {
+		// Restoring the old code would "upgrade" the DB back to it while the
+		// new version's schema changes stay.
+		$this->dbVersion('1.0.0');
+		$this->codeVersion('1.1.0');
+		$this->appManager->method('upgradeApp')->willThrowException(new \RuntimeException('migration boom'));
+
+		try {
+			$this->service->reconcile('myapp', $this->appPath);
+			$this->fail('expected AppInstallException');
+		} catch (AppInstallException $e) {
+			$this->assertStringNotContainsString('Backups tab', $e->getMessage());
+		}
+	}
+
+	public function testDependencyRefusalStopsBeforeTheUpgradeRoutine(): void {
+		// upgradeApp() runs the same check first, but a throw from there cannot be
+		// told apart from a failed migration; here the DB is provably untouched.
+		$this->dbVersion('1.0.0');
+		$this->codeVersion('1.1.0');
+		$boom = new \Exception('PostgreSQL is required');
+		$this->service->dependencyFailure = $boom;
+		$this->appManager->expects($this->never())->method('upgradeApp');
+		$this->logger->expects($this->once())->method('error')
+			->with($this->anything(), $this->callback(fn (array $ctx) => ($ctx['exception'] ?? null) === $boom));
+
+		try {
+			$this->service->reconcile('myapp', $this->appPath);
+			$this->fail('expected AppInstallException');
+		} catch (AppInstallException $e) {
+			$this->assertStringContainsString('PostgreSQL is required', $e->getMessage());
+		}
+		$this->assertFalse($this->service->upgradeStarted());
+	}
+
 	public function testWrapsUpgradeFailureWithOccHintAndLogsOriginal(): void {
 		$this->dbVersion('1.0.0');
 		$this->codeVersion('1.1.0');

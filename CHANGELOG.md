@@ -5,6 +5,21 @@ All notable changes to this project will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.6.0] - 2026-12-10
+
+### Fixed
+- Uploading an app whose `info.xml` does not allow the server's PHP or Nextcloud version (e.g. `<php max-version="8.4"/>` on PHP 8.5) replaced the installed files before Nextcloud refused the upgrade, leaving the whole instance answering 503 "upgrade needed". The PHP and Nextcloud `min-version`/`max-version` are now checked first, with Nextcloud's precision rules (`max-version="8.4"` allows 8.4.x), and `app_install_overwrite` still lifts the Nextcloud max-version; like Nextcloud, legacy `<owncloud>`, `requiremin`/`require`/`requiremax` count when `<nextcloud>` is absent. Nothing is touched when the check fails
+- When an update or install fails after the old files were moved aside but before Nextcloud's upgrade routine ran (e.g. extraction stops half-way, or Nextcloud refuses the new code for another unmet dependency such as `<database>` or `<lib>`), the previous version is now put back automatically. If the upgrade routine had already started, the new files stay in place (the database may already match them) and the error names the backup folder and points at `occ upgrade`; it no longer suggests restoring the backup, which would put old code over a possibly migrated schema
+- Restoring a backup that Nextcloud refuses before touching the database (unmet dependency) is undone instead of leaving the refused code in place
+- When the old version could not be moved aside as a backup, it was deleted and the update carried on; the update is now aborted with nothing changed
+
+### Security
+- Two simultaneous installs, updates or restores of the same app could delete each other's only copy of the previous version; a second request is now refused while the first one runs
+- Removing an app folder or backup deleted the targets of symlinks inside it instead of the links
+
+### Changed
+- Uploading an older version than the one installed is refused: Nextcloud cannot migrate an app's database back. This also applies to re-installing after a remove, since the database still records the removed version. Older versions can still be restored from the Backups tab
+
 ## [1.5.0] - 2026-11-12
 
 ### Added

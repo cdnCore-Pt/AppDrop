@@ -183,4 +183,92 @@ class BackupServiceTest extends TestCase {
 
 		$this->service->restore('myapp_backup_20260315_120000');
 	}
+
+	public function testRestoreIsUndoneWhenNextcloudRefusesTheBackupBeforeAnyDbChange(): void {
+		// e.g. the backup's max-version excludes this Nextcloud: leaving it in
+		// place would mean code != installed_version → instance-wide 503.
+		mkdir($this->tmpDir . '/myapp');
+		file_put_contents($this->tmpDir . '/myapp/current.txt', 'x');
+		mkdir($this->tmpDir . '/myapp_backup_20260315_120000');
+		file_put_contents($this->tmpDir . '/myapp_backup_20260315_120000/old.txt', 'x');
+		$boom = new AppInstallException("'myapp' v1.0 cannot run on this server: too old");
+		$this->upgrader->method('reconcile')->willThrowException($boom);
+		$this->upgrader->method('upgradeStarted')->willReturn(false);
+		$this->logger->expects($this->atLeastOnce())->method('error')
+			->with($this->anything(), $this->callback(fn (array $ctx) => ($ctx['exception'] ?? null) === $boom));
+
+		try {
+			$this->service->restore('myapp_backup_20260315_120000');
+			$this->fail('expected AppInstallException');
+		} catch (AppInstallException $e) {
+			$this->assertStringContainsString('too old', $e->getMessage());
+			$this->assertStringContainsString('still active', $e->getMessage());
+		}
+
+		$this->assertFileExists($this->tmpDir . '/myapp/current.txt');
+		$this->assertFileExists($this->tmpDir . '/myapp_backup_20260315_120000/old.txt');
+		$this->assertCount(1, glob($this->tmpDir . '/myapp_backup_*'));
+	}
+
+	public function testRestoreStaysInPlaceOnceTheUpgradeRoutineStarted(): void {
+		// the database may already match the restored code: do not swap again
+		mkdir($this->tmpDir . '/myapp');
+		mkdir($this->tmpDir . '/myapp_backup_20260315_120000');
+		file_put_contents($this->tmpDir . '/myapp_backup_20260315_120000/old.txt', 'x');
+		$this->upgrader->method('reconcile')->willThrowException(new AppInstallException('migration boom. Run `occ upgrade`'));
+		$this->upgrader->method('upgradeStarted')->willReturn(true);
+
+		try {
+			$this->service->restore('myapp_backup_20260315_120000');
+			$this->fail('expected AppInstallException');
+		} catch (AppInstallException $e) {
+			$this->assertStringContainsString('occ upgrade', $e->getMessage());
+		}
+
+		$this->assertFileExists($this->tmpDir . '/myapp/old.txt');
+	}
+
+	public function testRestoreRefusesWhileAnotherRequestIsChangingTheSameApp(): void {
+		// Two requests swapping the same app folder can delete each other's only copy.
+		mkdir($this->tmpDir . '/myapp');
+		mkdir($this->tmpDir . '/myapp_backup_20260315_120000');
+		$lock = BackupService::lockApp($this->tmpDir . '/myapp');
+		$this->upgrader->expects($this->never())->method('reconcile');
+
+		try {
+			$this->service->restore('myapp_backup_20260315_120000');
+			$this->fail('expected AppInstallException');
+		} catch (AppInstallException $e) {
+			$this->assertStringContainsString('in progress', $e->getMessage());
+		} finally {
+			fclose($lock);
+		}
+		$this->assertDirectoryExists($this->tmpDir . '/myapp_backup_20260315_120000');
+		$this->assertCount(1, glob($this->tmpDir . '/myapp_backup_*'), 'the live app must not have been moved aside');
+	}
+
+	public function testLockIsFreeAgainAfterRelease(): void {
+		fclose(BackupService::lockApp($this->tmpDir . '/myapp'));
+		$lock = BackupService::lockApp($this->tmpDir . '/myapp');
+		$this->assertIsResource($lock);
+		fclose($lock);
+	}
+
+	public function testDeleteRemovesSymlinksNotTheirTargets(): void {
+		$outside = $this->tmpDir . '/precious.txt';
+		file_put_contents($outside, 'keep me');
+		mkdir($this->tmpDir . '/outside_dir');
+		file_put_contents($this->tmpDir . '/outside_dir/keep.txt', 'keep me');
+		$backup = $this->tmpDir . '/myapp_backup_20260315_120000';
+		mkdir($backup);
+		symlink($outside, $backup . '/link.txt');
+		symlink($this->tmpDir . '/outside_dir', $backup . '/linkdir');
+		symlink($this->tmpDir . '/gone', $backup . '/dangling');
+
+		$this->service->delete('myapp_backup_20260315_120000');
+
+		$this->assertDirectoryDoesNotExist($backup);
+		$this->assertFileExists($outside);
+		$this->assertFileExists($this->tmpDir . '/outside_dir/keep.txt');
+	}
 }

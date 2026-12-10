@@ -226,4 +226,16 @@ class AppManagerServiceTest extends TestCase {
 
 		$this->service->removeApp('../etc');
 	}
+
+	public function testRemoveDeletesSymlinksNotTheirTargets(): void {
+		file_put_contents($this->tmpDir . '/precious.txt', 'keep me');
+		mkdir($this->tmpDir . '/half');
+		symlink($this->tmpDir . '/precious.txt', $this->tmpDir . '/half/link.txt');
+		symlink($this->tmpDir . '/gone', $this->tmpDir . '/half/dangling');
+
+		(new \ReflectionMethod(AppManagerService::class, 'removeDirectory'))->invoke($this->service, $this->tmpDir . '/half');
+
+		$this->assertDirectoryDoesNotExist($this->tmpDir . '/half');
+		$this->assertFileExists($this->tmpDir . '/precious.txt');
+	}
 }

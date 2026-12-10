@@ -9,9 +9,12 @@ declare(strict_types=1);
 
 namespace OCA\AppDrop\Service;
 
+use OCP\App\AppPathNotFoundException;
 use OCP\App\IAppManager;
 use OCP\IAppConfig;
+use OCP\IConfig;
 use OCP\IDBConnection;
+use OCP\L10N\IFactory;
 use Psr\Log\LoggerInterface;
 
 /**
@@ -24,6 +27,8 @@ use Psr\Log\LoggerInterface;
  */
 class AppUpgradeService {
 	private const APP_ID = 'appdrop';
+
+	private bool $upgradeStarted = false;
 
 	public function __construct(
 		private readonly IAppManager $appManager,
@@ -150,6 +155,7 @@ class AppUpgradeService {
 	 * @throws AppInstallException when the upgrade routine fails
 	 */
 	public function reconcile(string $appId, string $appPath): void {
+		$this->upgradeStarted = false;
 		$installedVersion = $this->installedVersion($appId);
 		if ($installedVersion === '') {
 			return;
@@ -161,13 +167,21 @@ class AppUpgradeService {
 		}
 
 		try {
-			if (method_exists($this->appManager, 'upgradeApp')) {
-				// OCP API since Nextcloud 32
-				$this->appManager->upgradeApp($appId);
-			} else {
-				// ponytail: private API, only path on NC 30/31; drop when min-version >= 32
-				\OC_App::updateApp($appId);
-			}
+			$this->checkDependencies($appId);
+		} catch (\Throwable $e) {
+			$this->logger->error('[AppDrop] Nextcloud refuses the new app code: unmet dependencies', [
+				'app' => self::APP_ID,
+				'appId' => $appId,
+				'from' => $installedVersion,
+				'to' => $codeVersion,
+				'exception' => $e,
+			]);
+			throw new AppInstallException("'{$appId}' v{$codeVersion} cannot run on this server: {$e->getMessage()}");
+		}
+
+		$this->upgradeStarted = true;
+		try {
+			$entered = $this->runUpgradeRoutine($appId);
 		} catch (\Throwable $e) {
 			$this->logger->error('[AppDrop] App upgrade failed after code change', [
 				'app' => self::APP_ID,
@@ -178,7 +192,21 @@ class AppUpgradeService {
 			]);
 			throw new AppInstallException(
 				"Files for '{$appId}' are in place but its upgrade from v{$installedVersion} to v{$codeVersion} failed: "
-				. "{$e->getMessage()}. Run `occ upgrade` to finish it, or restore a backup from the Backups tab.",
+				// no "restore a backup": old code over a partly migrated schema is worse
+				. "{$e->getMessage()}. Run `occ upgrade` to finish it.",
+			);
+		}
+		if (!$entered) {
+			// \OC_App::updateApp() returns false only before any DB access
+			$this->upgradeStarted = false;
+			$this->logger->error('[AppDrop] Nextcloud refused to run the app upgrade (see earlier log entries)', [
+				'app' => self::APP_ID,
+				'appId' => $appId,
+				'from' => $installedVersion,
+				'to' => $codeVersion,
+			]);
+			throw new AppInstallException(
+				"Nextcloud refused to upgrade '{$appId}' from v{$installedVersion} to v{$codeVersion}; see the Nextcloud log.",
 			);
 		}
 
@@ -196,6 +224,62 @@ class AppUpgradeService {
 				. 'Run `occ upgrade` to finish the update.',
 			);
 		}
+	}
+
+	/**
+	 * Whether the last reconcile() entered Nextcloud's upgrade routine. Until
+	 * it does, the database is provably untouched; from then on repair steps
+	 * and migrations may have changed it, even if the routine threw.
+	 */
+	public function upgradeStarted(): bool {
+		return $this->upgradeStarted;
+	}
+
+	/**
+	 * Nextcloud's own dependency check (PHP, database, libs, OS, ...) on the
+	 * code now on disk. The upgrade routine starts with the same check, but a
+	 * throw from there cannot be told apart from a failed migration; here the
+	 * database is provably untouched.
+	 *
+	 * @throws \Exception naming the unmet dependencies
+	 */
+	protected function checkDependencies(string $appId): void {
+		// private API, present on NC 30-35; without it the upgrade routine still checks
+		if (!is_callable([\OC_App::class, 'checkAppDependencies'])) {
+			return;
+		}
+		$this->appManager->clearAppsCache();
+		try {
+			// refresh the cached app path like the upgrade routine does
+			// (re-install after a remove, same app also in another apps folder)
+			$this->appManager->getAppPath($appId, true);
+		} catch (AppPathNotFoundException) {
+			return; // leave the verdict to the upgrade routine
+		}
+		$info = $this->appManager->getAppInfo($appId);
+		if (!is_array($info)) {
+			return; // not found by Nextcloud (yet): leave the verdict to the upgrade routine
+		}
+		$config = \OCP\Server::get(IConfig::class);
+		\OC_App::checkAppDependencies(
+			$config,
+			\OCP\Server::get(IFactory::class)->get('core'),
+			$info,
+			in_array($appId, (array)$config->getSystemValue('app_install_overwrite', []), true),
+		);
+	}
+
+	/**
+	 * Nextcloud's app upgrade routine. False = refused before touching the DB.
+	 */
+	protected function runUpgradeRoutine(string $appId): bool {
+		if (method_exists($this->appManager, 'upgradeApp')) {
+			// OCP API since Nextcloud 32; throws on failure, never returns false
+			$this->appManager->upgradeApp($appId);
+			return true;
+		}
+		// ponytail: private API, only path on NC 30/31; drop when min-version >= 32
+		return \OC_App::updateApp($appId);
 	}
 
 	private function readCodeVersion(string $infoXmlPath): string {

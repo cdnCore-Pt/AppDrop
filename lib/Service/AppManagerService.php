@@ -170,6 +170,11 @@ class AppManagerService {
 	}
 
 	private function removeDirectory(string $path): void {
+		// never getRealPath(): it resolves symlinks, deleting their targets outside the app
+		if (is_link($path)) {
+			unlink($path);
+			return;
+		}
 		if (!is_dir($path)) {
 			return;
 		}
@@ -181,9 +186,9 @@ class AppManagerService {
 
 		foreach ($items as $item) {
 			if ($item->isDir() && !$item->isLink()) {
-				rmdir($item->getRealPath());
+				rmdir($item->getPathname());
 			} else {
-				unlink($item->getRealPath());
+				unlink($item->getPathname());
 			}
 		}
 

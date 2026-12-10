@@ -77,6 +77,29 @@ class BackupService {
 	}
 
 	/**
+	 * Exclusive lock for a request that swaps the app folder $appPath (install,
+	 * update, restore): two of them interleaved delete each other's only copy
+	 * of the previous version. Release with fclose().
+	 *
+	 * @return resource
+	 * @throws AppInstallException when another request holds it
+	 */
+	public static function lockApp(string $appPath) {
+		// shortcut: flock in the local temp dir only serialises requests of one web node;
+		// switch to ILockingProvider if the apps folder is shared between nodes
+		$handle = fopen(sys_get_temp_dir() . '/appdrop-' . md5($appPath) . '.lock', 'c');
+		if ($handle === false || !flock($handle, LOCK_EX | LOCK_NB)) {
+			if ($handle !== false) {
+				fclose($handle);
+			}
+			throw new AppInstallException(
+				"Another install, update or restore of '" . basename($appPath) . "' is in progress. Try again when it has finished.",
+			);
+		}
+		return $handle;
+	}
+
+	/**
 	 * Restore a backup: rename backup dir → app dir.
 	 */
 	public function restore(string $dirName): void {
@@ -93,23 +116,49 @@ class BackupService {
 		$appId = $m[1];
 		$appPath = $basePath . '/' . $appId;
 
-		// If current app exists, back it up first
-		if (is_dir($appPath)) {
-			$newBackup = self::freeBackupPath($appPath);
-			if (!rename($appPath, $newBackup)) {
-				throw new AppInstallException("Could not back up current app '{$appId}' before restoring.");
+		$lock = self::lockApp($appPath);
+		try {
+			$newBackup = null;
+			// If current app exists, back it up first
+			if (is_dir($appPath)) {
+				$newBackup = self::freeBackupPath($appPath);
+				if (!rename($appPath, $newBackup)) {
+					throw new AppInstallException("Could not back up current app '{$appId}' before restoring.");
+				}
+				$this->logger->info("[AppDrop] Backed up current '{$appId}' to '{$newBackup}' before restore.");
 			}
-			$this->logger->info("[AppDrop] Backed up current '{$appId}' to '{$newBackup}' before restore.");
+
+			if (!rename($backupPath, $appPath)) {
+				throw new AppInstallException("Could not restore backup '{$dirName}'.");
+			}
+
+			$this->logger->info("[AppDrop] Restored backup '{$dirName}' to '{$appPath}'.");
+
+			// The restored code is (usually) an older version than the DB records.
+			try {
+				$this->upgrader->reconcile($appId, $appPath);
+			} catch (\Throwable $e) {
+				if ($this->upgrader->upgradeStarted()) {
+					throw $e; // the database may already match the restored code
+				}
+				// Database untouched: leaving the restored code in place would mean 503.
+				$this->logger->error('[AppDrop] Restore refused before any database change; undoing it', [
+					'app' => 'appdrop',
+					'appId' => $appId,
+					'backup' => $dirName,
+					'exception' => $e,
+				]);
+				$undone = rename($appPath, $backupPath) && ($newBackup === null || rename($newBackup, $appPath));
+				throw new AppInstallException(
+					"Backup '{$dirName}' was not restored: " . rtrim($e->getMessage(), '.') . '. '
+					. ($undone
+						? 'The current version is still active.'
+						: "The previous state could not be put back automatically; check the '{$appId}' folders in the apps folder."),
+				);
+			}
+		} finally {
+			fclose($lock);
 		}
-
-		if (!rename($backupPath, $appPath)) {
-			throw new AppInstallException("Could not restore backup '{$dirName}'.");
-		}
-
-		$this->logger->info("[AppDrop] Restored backup '{$dirName}' to '{$appPath}'.");
-
-		// The restored code is (usually) an older version than the DB records.
-		$this->upgrader->reconcile($appId, $appPath);
 	}
 
 	/**
@@ -139,6 +188,11 @@ class BackupService {
 	}
 
 	private function removeDirectory(string $path): void {
+		// never getRealPath(): it resolves symlinks, deleting their targets outside the app
+		if (is_link($path)) {
+			unlink($path);
+			return;
+		}
 		if (!is_dir($path)) {
 			return;
 		}
@@ -150,9 +204,9 @@ class BackupService {
 
 		foreach ($items as $item) {
 			if ($item->isDir() && !$item->isLink()) {
-				rmdir($item->getRealPath());
+				rmdir($item->getPathname());
 			} else {
-				unlink($item->getRealPath());
+				unlink($item->getPathname());
 			}
 		}
 
